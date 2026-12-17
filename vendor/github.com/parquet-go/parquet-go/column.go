@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 
+	"github.com/parquet-go/bitpack/unsafecast"
 	"github.com/parquet-go/parquet-go/compress"
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/encoding"
@@ -38,6 +39,7 @@ type Column struct {
 	maxRepetitionLevel byte
 	maxDefinitionLevel byte
 	index              uint16
+	ignoreOrder        bool
 }
 
 // Type returns the type of the column.
@@ -192,6 +194,10 @@ func (c *Column) GoType() reflect.Type { return goTypeOf(c) }
 // Value returns the sub-value in base for the child column at the given
 // index.
 func (c *Column) Value(base reflect.Value) reflect.Value {
+	if base.Kind() != reflect.Map {
+		field := groupField{name: c.schema.Name}
+		return field.Value(base)
+	}
 	return base.MapIndex(reflect.ValueOf(&c.schema.Name).Elem())
 }
 
@@ -209,7 +215,16 @@ func (c *Column) forEachLeaf(do func(*Column)) {
 }
 
 func openColumns(file *File, metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex) (*Column, error) {
-	cl := columnLoader{}
+	return openColumnsWithCodecs(file, file.compressionCodecs(), metadata, columnIndexes, offsetIndexes)
+}
+
+// openColumnsWithCodecs is openColumns with the codecs the leaf columns are
+// given: each replaces the default codec of its kind (see
+// FileCompressionCodecs). It lets a column tree opened without its file
+// still use the file's codecs.
+func openColumnsWithCodecs(file *File, codecs []compress.Codec, metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex) (*Column, error) {
+	cl := columnLoader{codecs: codecs}
+	cl.reserve(metadata, columnIndexes, offsetIndexes)
 
 	c, err := cl.open(file, metadata, columnIndexes, offsetIndexes, nil)
 	if err != nil {
@@ -282,14 +297,108 @@ type columnLoader struct {
 	schemaIndex         int
 	columnOrderIndex    int
 	rowGroupColumnIndex int
+
+	// codecs replace the default compression codecs of their kinds.
+	codecs []compress.Codec
+
+	// The shape of the column tree is fully determined by the schema, so its
+	// parts are allocated once here and handed out in slices as the tree is
+	// built. A file with C schema elements, L of them leaves, and R row groups
+	// used to cost C + 2*(C-1) + 3*L allocations; it now costs six.
+	columns     []Column
+	children    []*Column
+	fields      []Field
+	chunks      []*format.ColumnChunk
+	columnIndex []*format.ColumnIndex
+	offsetIndex []*format.OffsetIndex
+	// paths backs every column's path. A column's path is its parent's path
+	// plus its own name, so the segments across the whole tree sum to a size
+	// the schema determines up front.
+	paths []string
+}
+
+func (cl *columnLoader) reserve(metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex) {
+	numColumns := len(metadata.Schema)
+	if numColumns == 0 {
+		return
+	}
+	// Walk the schema in its depth-first order to count leaves and to sum the
+	// path lengths: a node at depth d has a path of d+1 names, and remaining
+	// tracks how many children are still open at each ancestor level, so its
+	// length is the current depth.
+	numLeaves := 0
+	pathSegments := 0
+	// remaining tracks the open-children counts per ancestor level; its cap
+	// keeps the common shallow schema on the stack, a deeper one grows to heap.
+	remaining := make([]int32, 0, 16)
+	for i := range metadata.Schema {
+		pathSegments += len(remaining) + 1
+		if isLeafSchemaElement(&metadata.Schema[i]) {
+			numLeaves++
+		}
+		if n := metadata.Schema[i].NumChildren; n.Valid && n.V > 0 {
+			remaining = append(remaining, n.V)
+		} else {
+			// A leaf closes itself and any ancestors whose last child it was.
+			for len(remaining) > 0 {
+				remaining[len(remaining)-1]--
+				if remaining[len(remaining)-1] > 0 {
+					break
+				}
+				remaining = remaining[:len(remaining)-1]
+			}
+		}
+	}
+	numRowGroups := len(metadata.RowGroups)
+
+	cl.columns = make([]Column, numColumns)
+	// Every column but the root is a child of exactly one group, and appears
+	// once in that group's fields.
+	cl.children = make([]*Column, numColumns-1)
+	cl.fields = make([]Field, numColumns-1)
+	cl.paths = make([]string, pathSegments)
+
+	if n := numLeaves * numRowGroups; n > 0 {
+		cl.chunks = make([]*format.ColumnChunk, n)
+		if len(columnIndexes) > 0 {
+			cl.columnIndex = make([]*format.ColumnIndex, n)
+		}
+		if len(offsetIndexes) > 0 {
+			cl.offsetIndex = make([]*format.OffsetIndex, n)
+		}
+	}
+}
+
+// allocate cuts the first n elements off the front of the slab and returns them
+// with their capacity clamped, so that appending to the result cannot reach into
+// the rest of the slab.
+//
+// The caller must have reserved room for n, and n must not be negative: a
+// negative n or a slab shorter than n panics. Every slab is sized from the
+// schema, and the only value the schema does not bound is a group's
+// NumChildren, which open rejects when it is negative or larger than the
+// children slab before allocating from it.
+func allocate[T any](slab *[]T, n int) []T {
+	taken := (*slab)[:n:n]
+	*slab = (*slab)[n:]
+	return taken
 }
 
 func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex, path []string) (*Column, error) {
-	c := &Column{
-		file:   file,
-		schema: &metadata.Schema[cl.schemaIndex],
+	if cl.schemaIndex >= len(cl.columns) {
+		return nil, fmt.Errorf("column schema index %d is out of range: %d >= %d",
+			cl.schemaIndex, cl.schemaIndex, len(cl.columns))
 	}
-	c.path = columnPath(path).append(c.schema.Name)
+	c := &cl.columns[cl.schemaIndex]
+	c.file = file
+	c.schema = &metadata.Schema[cl.schemaIndex]
+
+	// A column's path is its parent's path plus its own name, cut from the
+	// shared slab rather than concatenated into a fresh slice per column.
+	p := allocate(&cl.paths, len(path)+1)
+	copy(p, path)
+	p[len(path)] = c.schema.Name
+	c.path = columnPath(p)
 
 	cl.schemaIndex++
 	numChildren := 0
@@ -298,10 +407,21 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 	}
 
 	if isLeafSchemaElement(c.schema) {
-		c.typ = schemaElementTypeOf(c.schema)
+		var err error
+		c.typ, c.ignoreOrder, err = schemaElementTypeOf(c.schema)
+		if err != nil {
+			return nil, err
+		}
 
 		if cl.columnOrderIndex < len(metadata.ColumnOrders) {
-			c.order = &metadata.ColumnOrders[cl.columnOrderIndex]
+			order := &metadata.ColumnOrders[cl.columnOrderIndex]
+			if _, ok := order.Value.(*format.TypeDefinedOrder); !ok {
+				// The Parquet spec requires ignoring min/max statistics when
+				// a column uses a ColumnOrder the reader does not support.
+				c.ignoreOrder = true
+			} else if !c.ignoreOrder {
+				c.order = order
+			}
 			cl.columnOrderIndex++
 		}
 
@@ -309,32 +429,32 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 		rowGroupColumnIndex := cl.rowGroupColumnIndex
 		cl.rowGroupColumnIndex++
 
-		c.chunks = make([]*format.ColumnChunk, 0, len(rowGroups))
-		c.columnIndex = make([]*format.ColumnIndex, 0, len(rowGroups))
-		c.offsetIndex = make([]*format.OffsetIndex, 0, len(rowGroups))
+		c.chunks = allocate(&cl.chunks, len(rowGroups))
 
 		for i, rowGroup := range rowGroups {
 			if rowGroupColumnIndex >= len(rowGroup.Columns) {
 				return nil, fmt.Errorf("row group at index %d does not have enough columns", i)
 			}
-			c.chunks = append(c.chunks, &rowGroup.Columns[rowGroupColumnIndex])
+			c.chunks[i] = &rowGroup.Columns[rowGroupColumnIndex]
 		}
 
 		if len(columnIndexes) > 0 {
+			c.columnIndex = allocate(&cl.columnIndex, len(rowGroups))
 			for i := range rowGroups {
 				if rowGroupColumnIndex >= len(columnIndexes) {
 					return nil, fmt.Errorf("row group at index %d does not have enough column index pages", i)
 				}
-				c.columnIndex = append(c.columnIndex, &columnIndexes[rowGroupColumnIndex])
+				c.columnIndex[i] = &columnIndexes[rowGroupColumnIndex]
 			}
 		}
 
 		if len(offsetIndexes) > 0 {
+			c.offsetIndex = allocate(&cl.offsetIndex, len(rowGroups))
 			for i := range rowGroups {
 				if rowGroupColumnIndex >= len(offsetIndexes) {
 					return nil, fmt.Errorf("row group at index %d does not have enough offset index pages", i)
 				}
-				c.offsetIndex = append(c.offsetIndex, &offsetIndexes[rowGroupColumnIndex])
+				c.offsetIndex[i] = &offsetIndexes[rowGroupColumnIndex]
 			}
 		}
 
@@ -351,6 +471,24 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 			// the page headers to determine which compression and encodings are
 			// applied.
 			for _, encoding := range c.chunks[0].MetaData.Encoding {
+				// BIT_PACKED appears in the encodings list when the
+				// deprecated bit-packed encoding was used for repetition
+				// or definition levels. Encodings.md: "Note that the
+				// BIT_PACKED encoding method is only supported for
+				// encoding repetition and definition levels." It is never
+				// a data page encoding, so it must not be reported as the
+				// column encoding (it would make schemas derived from
+				// this file unwritable).
+				//
+				// Same for anything canEncode rejects for this type. RLE is
+				// also listed for levels, but only counts for BOOLEAN
+				// (canEncode accepts it for INT32 for dictionary indexes).
+				// ALP can't encode but is still the column encoding.
+				kind := c.typ.Kind()
+				if (encoding == format.RLE && kind != Boolean) ||
+					(encoding != format.ALP && !canEncode(LookupEncoding(encoding), kind)) {
+					continue
+				}
 				if c.encoding == nil {
 					c.encoding = LookupEncoding(encoding)
 				}
@@ -359,28 +497,52 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 					break
 				}
 			}
-			c.compression = LookupCompressionCodec(c.chunks[0].MetaData.Codec)
+			c.compression = lookupCompressionCodec(cl.codecs, c.chunks[0].MetaData.Codec)
 		}
 
 		return c, nil
 	}
 
 	c.typ = &groupType{}
-	if lt := c.schema.LogicalType; lt.Valid && lt.V.Map != nil {
+	switch c.schema.LogicalType.Value.(type) {
+	case *format.MapType:
 		c.typ = &mapType{}
-	} else if lt.Valid && lt.V.List != nil {
+	case *format.ListType:
 		c.typ = &listType{}
-	} else if lt.Valid && lt.V.Variant != nil {
+	case *format.VariantType:
 		c.typ = &variantType{}
-	} else if ct := c.schema.ConvertedType; ct.Valid {
-		switch ct.V {
-		case deprecated.Map:
-			c.typ = &mapType{}
-		case deprecated.List:
-			c.typ = &listType{}
+	default:
+		// Fall back on the deprecated converted type when the schema element
+		// carries no logical type annotation we recognize.
+		if ct := c.schema.ConvertedType; ct.Valid {
+			switch ct.V {
+			case deprecated.Map:
+				c.typ = &mapType{}
+			case deprecated.List:
+				c.typ = &listType{}
+			}
 		}
 	}
-	c.columns = make([]*Column, numChildren)
+	// NumChildren is read from the file. A negative count panics in allocate,
+	// and a count past the children slab would cut past the memory reserved
+	// for this schema. Reject both before slicing.
+	//
+	// The slab, rather than the schema elements that remain, is the upper
+	// bound. Only the slab bounds the total across every group: a schema
+	// where each group's claim fits the elements after it can still claim
+	// more children in total than the schema has to give.
+	if numChildren < 0 {
+		return nil, fmt.Errorf("column %q declares a negative number of children: %d",
+			c.schema.Name, numChildren)
+	}
+	if numChildren > len(cl.children) {
+		return nil, fmt.Errorf("column %q declares %d children but only %d schema elements are left to be children",
+			c.schema.Name, numChildren, len(cl.children))
+	}
+
+	// Reserve this group's children before recursing, so that a child's own
+	// children are cut from the slab after ours rather than overlapping them.
+	c.columns = allocate(&cl.children, numChildren)
 
 	for i := range c.columns {
 		if cl.schemaIndex >= len(metadata.Schema) {
@@ -395,7 +557,7 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 		}
 	}
 
-	c.fields = make([]Field, len(c.columns))
+	c.fields = allocate(&cl.fields, len(c.columns))
 	for i, column := range c.columns {
 		c.fields[i] = column
 	}
@@ -413,67 +575,106 @@ func isLeafSchemaElement(element *format.SchemaElement) bool {
 	return element.Type.Valid
 }
 
-func schemaElementTypeOf(s *format.SchemaElement) Type {
-	if s.LogicalType.Valid {
-		lt := &s.LogicalType.V
-		// A logical type exists, the Type interface implementations in this
-		// package are all based on the logical parquet types declared in the
-		// format sub-package so we can return them directly via a pointer type
-		// conversion.
-		switch {
-		case lt.UTF8 != nil:
-			return (*stringType)(lt.UTF8)
-		case lt.Map != nil:
-			return (*mapType)(lt.Map)
-		case lt.List != nil:
-			return (*listType)(lt.List)
-		case lt.Enum != nil:
-			return (*enumType)(lt.Enum)
-		case lt.Decimal != nil:
-			// A parquet decimal can be one of several different physical types.
-			if s.Type.Valid {
-				var typ Type
-				switch kind := Kind(s.Type.V); kind {
-				case Int32:
-					typ = Int32Type
-				case Int64:
-					typ = Int64Type
-				case ByteArray:
-					typ = ByteArrayType
-				case FixedLenByteArray:
-					if !s.TypeLength.Valid {
-						panic("DECIMAL using FIXED_LEN_BYTE_ARRAY must specify a length")
-					}
-					typ = FixedLenByteArrayType(int(s.TypeLength.V))
-				default:
-					panic("DECIMAL must be of type INT32, INT64, BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY but got " + kind.String())
-				}
-				return &decimalType{
-					decimal: *lt.Decimal,
-					Type:    typ,
-				}
-			}
-		case lt.Date != nil:
-			return (*dateType)(lt.Date)
-		case lt.Time != nil:
-			return (*timeType)(lt.Time)
-		case lt.Timestamp != nil:
-			return (*timestampType)(lt.Timestamp)
-		case lt.Integer != nil:
-			return (*intType)(lt.Integer)
-		case lt.Unknown != nil:
-			return (*nullType)(lt.Unknown)
-		case lt.Json != nil:
-			return (*jsonType)(lt.Json)
-		case lt.Bson != nil:
-			return (*bsonType)(lt.Bson)
-		case lt.UUID != nil:
-			return (*uuidType)(lt.UUID)
-		case lt.Geometry != nil:
-			return (*geometryType)(lt.Geometry)
-		case lt.Geography != nil:
-			return (*geographyType)(lt.Geography)
+// schemaElementTypeOf returns the leaf type and whether the file's column
+// order must be ignored because the annotation is unsupported.
+//
+// A FIXED_LEN_BYTE_ARRAY annotation that names its own width (UUID, INTERVAL,
+// FLOAT16) is kept when the schema element omits type_length. An annotation
+// that does not determine a width, on a FIXED_LEN_BYTE_ARRAY element that also
+// omits type_length, is rejected: the physical type cannot be reconstructed,
+// and reporting it as NULL would drop the column's values.
+func schemaElementTypeOf(s *format.SchemaElement) (Type, bool, error) {
+	if t := annotatedSchemaElementType(s); t != nil {
+		// UNKNOWN represents an all-null column regardless of physical type.
+		if _, ok := t.(*nullType); ok {
+			return t, false, nil
 		}
+		if physical := t.PhysicalType(); physical != nil && *physical == s.Type.V {
+			if *physical != format.FixedLenByteArray || fixedLenByteArrayAnnotationAccepted(s, t) {
+				return t, false, nil
+			}
+		}
+	}
+	phys := physicalSchemaElementType(s)
+	ignore := s.LogicalType.Value != nil || s.ConvertedType.Valid
+	if ignore && s.Type.Valid && s.Type.V == format.FixedLenByteArray && !s.TypeLength.Valid {
+		if _, isNull := phys.(*nullType); isNull {
+			return nil, false, fmt.Errorf("FIXED_LEN_BYTE_ARRAY column %q is missing type_length: %w", s.Name, ErrCorrupted)
+		}
+	}
+	return phys, ignore, nil
+}
+
+// fixedLenByteArrayAnnotationAccepted reports whether an annotation whose
+// physical type is FIXED_LEN_BYTE_ARRAY agrees with the schema element. A
+// missing type_length is accepted when the annotation itself fixes the width.
+func fixedLenByteArrayAnnotationAccepted(s *format.SchemaElement, t Type) bool {
+	if s.TypeLength.Valid {
+		return t.Length() == int(s.TypeLength.V)
+	}
+	return t.Length() > 0
+}
+
+func annotatedSchemaElementType(s *format.SchemaElement) Type {
+	// A logical type exists, the Type interface implementations in this
+	// package are all based on the logical parquet types declared in the
+	// format sub-package so we can return them directly via a pointer type
+	// conversion.
+	switch lt := s.LogicalType.Value.(type) {
+	case *format.StringType:
+		return (*stringType)(lt)
+	case *format.MapType:
+		return (*mapType)(lt)
+	case *format.ListType:
+		return (*listType)(lt)
+	case *format.EnumType:
+		return (*enumType)(lt)
+	case *format.DecimalType:
+		// A parquet decimal can be one of several different physical types.
+		if s.Type.Valid {
+			var typ Type
+			switch kind := Kind(s.Type.V); kind {
+			case Int32:
+				typ = Int32Type
+			case Int64:
+				typ = Int64Type
+			case ByteArray:
+				typ = ByteArrayType
+			case FixedLenByteArray:
+				if !s.TypeLength.Valid {
+					return nil
+				}
+				typ = FixedLenByteArrayType(int(s.TypeLength.V))
+			default:
+				return nil
+			}
+			return &decimalType{
+				decimal: *lt,
+				Type:    typ,
+			}
+		}
+	case *format.DateType:
+		return (*dateType)(lt)
+	case *format.TimeType:
+		return canonicalTimeType(lt)
+	case *format.TimestampType:
+		return canonicalTimestampType(lt)
+	case *format.IntType:
+		return canonicalIntType(lt)
+	case *format.NullType:
+		return (*nullType)(lt)
+	case *format.JsonType:
+		return (*jsonType)(lt)
+	case *format.BsonType:
+		return (*bsonType)(lt)
+	case *format.UUIDType:
+		return (*uuidType)(lt)
+	case *format.Float16Type:
+		return float16Type{}
+	case *format.GeometryType:
+		return (*geometryType)(lt)
+	case *format.GeographyType:
+		return (*geographyType)(lt)
 	}
 
 	if s.ConvertedType.Valid {
@@ -504,13 +705,13 @@ func schemaElementTypeOf(s *format.SchemaElement) Type {
 						typ = Int64Type
 					case FixedLenByteArray:
 						if !s.TypeLength.Valid {
-							panic("DECIMAL using FIXED_LEN_BYTE_ARRAY must specify a length")
+							return nil
 						}
 						typ = FixedLenByteArrayType(int(s.TypeLength.V))
 					case ByteArray:
 						typ = ByteArrayType
 					default:
-						panic("DECIMAL must be of type INT32, INT64, BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY but got " + kind.String())
+						return nil
 					}
 					return &decimalType{
 						decimal: format.DecimalType{
@@ -556,6 +757,10 @@ func schemaElementTypeOf(s *format.SchemaElement) Type {
 		}
 	}
 
+	return nil
+}
+
+func physicalSchemaElementType(s *format.SchemaElement) Type {
 	if s.Type.Valid {
 		// The column only has a physical type, convert it to one of the
 		// primitive types supported by this package.
@@ -763,8 +968,24 @@ func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetition
 	}
 
 	values := pageType.NewValues(pageValues, pageOffsets)
+	if err := rejectDataPageRuns(pageEncoding, pageKind, numValues, data); err != nil {
+		return nil, err
+	}
 	values, err := pageType.Decode(values, data, pageEncoding)
 	if err != nil {
+		return nil, err
+	}
+
+	if isDictionaryEncoding(pageEncoding) {
+		// Dictionary.Lookup panics on an index outside [0, dict.Len()). A
+		// corrupted page has to be rejected here, before those indexes are read.
+		if dict == nil {
+			return nil, fmt.Errorf("decoding dictionary-encoded data page: no dictionary found: %w", ErrCorrupted)
+		}
+		if err := checkDictionaryIndexBounds(values.Int32(), numValues, dict.Len()); err != nil {
+			return nil, fmt.Errorf("decoding indexes of dictionary-encoded data page: %w", err)
+		}
+	} else if err := checkPageDataCapacity(pageKind, c.Type().Length(), numValues, values); err != nil {
 		return nil, err
 	}
 
@@ -790,16 +1011,35 @@ func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetition
 }
 
 func decodeLevelsV1(enc encoding.Encoding, numValues int, data []byte) (*buffer[byte], []byte, error) {
-	if len(data) < 4 {
+	n := 0
+	if len(data) >= 4 {
+		n = int(binary.LittleEndian.Uint32(data))
+	}
+	// A length that does not fit in the bytes after the prefix is truncated
+	// input. On a 32-bit platform a uint32 of 1<<31 or more overflows int and
+	// is negative; comparing that negative value with len(data) passes, and
+	// slicing with it panics.
+	j, ok := levelBlockEnd(len(data), n)
+	if !ok {
 		return nil, data, io.ErrUnexpectedEOF
 	}
-	i := 4
-	j := 4 + int(binary.LittleEndian.Uint32(data))
-	if j > len(data) {
-		return nil, data, io.ErrUnexpectedEOF
-	}
-	levels, err := decodeLevels(enc, numValues, data[i:j])
+	levels, err := decodeLevels(enc, numValues, data[4:j])
 	return levels, data[j:], err
+}
+
+// levelBlockEnd is the index just past a data page v1 level block of length n
+// in a buffer of dataLen bytes. The block is a 4-byte little-endian length
+// followed by that many payload bytes.
+//
+// n is that length converted to int. A negative n does not fit in the buffer:
+// that is what a uint32 length of 1<<31 or more becomes on a 32-bit platform.
+// The fit check itself compares the length as uint64, so an in-range int that
+// is still larger than the buffer is rejected on 32-bit and 64-bit platforms.
+func levelBlockEnd(dataLen, n int) (int, bool) {
+	if dataLen < 4 || n < 0 || uint64(n) > uint64(dataLen-4) {
+		return 0, false
+	}
+	return 4 + n, true
 }
 
 func decodeLevelsV2(enc encoding.Encoding, numValues int, data []byte, length int64) (*buffer[byte], []byte, error) {
@@ -808,6 +1048,9 @@ func decodeLevelsV2(enc encoding.Encoding, numValues int, data []byte, length in
 }
 
 func decodeLevels(enc encoding.Encoding, numValues int, data []byte) (levels *buffer[byte], err error) {
+	if err := rejectLevelRuns(enc, numValues, data); err != nil {
+		return nil, err
+	}
 	levels = buffers.get(numValues)
 	decoded, err := enc.DecodeLevels(levels.data.Slice(), data)
 	if err != nil {
@@ -859,13 +1102,117 @@ func (c *Column) decodeDictionary(header DictionaryPageHeader, page *buffer[byte
 
 	// Dictionaries always have PLAIN encoding, so we need to allocate offsets for the decoded page.
 	numValues := int(header.NumValues())
-	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, LookupEncoding(pageEncoding))
+	pageEnc := LookupEncoding(pageEncoding)
+	if err := rejectDictionaryPageRuns(pageEnc, pageType.Kind(), numValues, pageData); err != nil {
+		return nil, err
+	}
+	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, pageEnc)
 	values := pageType.NewValues(make([]byte, 0, dictBufferSize), make([]uint32, 0, numValues))
-	values, err := pageType.Decode(values, pageData, LookupEncoding(pageEncoding))
+	values, err := pageType.Decode(values, pageData, pageEnc)
 	if err != nil {
 		return nil, err
 	}
+	if err := checkPageDataCapacity(pageType.Kind(), pageType.Length(), numValues, values); err != nil {
+		return nil, err
+	}
 	return pageType.NewDictionary(int(c.index), numValues, values), nil
+}
+
+// checkDictionaryIndexBounds reports an error when an index the page keeps is
+// outside [0, dictLen).
+//
+// newIndexedPage keeps the first numValues decoded indexes and drops the
+// tail. When the decoded slice is shorter, it fills the rest with zeros (the
+// truncated all-zero RLE case). Those zeros are indexes the page will look
+// up, so an empty dictionary is still rejected. An out-of-range value that
+// the page drops is not.
+func checkDictionaryIndexBounds(decoded []int32, numValues, dictLen int) error {
+	if numValues <= 0 {
+		return nil
+	}
+	n := numValues
+	if n > len(decoded) {
+		if dictLen <= 0 {
+			return dictionaryIndexOutOfBounds(0, dictLen)
+		}
+		n = len(decoded)
+	}
+	if n == 0 {
+		return nil
+	}
+	index, bad := dictionaryIndexOutOfRange(decoded[:n], dictLen)
+	if !bad {
+		return nil
+	}
+	return dictionaryIndexOutOfBounds(index, dictLen)
+}
+
+func dictionaryIndexOutOfBounds(index int32, dictLen int) error {
+	return fmt.Errorf("dictionary index %d is out of bounds [0,%d): %w", index, dictLen, ErrCorrupted)
+}
+
+// dictionaryIndexOutOfRange returns the first index outside [0, dictLen).
+//
+// Valid pages take a single unsigned max over the indexes. A negative index
+// is a uint32 at or above 1<<31, so it compares out of range for every
+// dictionary an int32 index can address (dictLen <= MaxInt32). A longer
+// dictionary can only reject a negative index.
+func dictionaryIndexOutOfRange(indexes []int32, dictLen int) (int32, bool) {
+	if dictLen <= 0 {
+		if len(indexes) == 0 {
+			return 0, false
+		}
+		return indexes[0], true
+	}
+	if dictLen > math.MaxInt32 {
+		for _, index := range indexes {
+			if index < 0 {
+				return index, true
+			}
+		}
+		return 0, false
+	}
+	limit := uint32(dictLen)
+	if maxUint32(unsafecast.Slice[uint32](indexes)) < limit {
+		return 0, false
+	}
+	// The max is out of range. Name the first such index. If the walk finds
+	// none, every kept index is inside the dictionary.
+	for _, index := range indexes {
+		if uint32(index) >= limit {
+			return index, true
+		}
+	}
+	return 0, false
+}
+
+// checkPageDataCapacity reports whether the decoded values contain enough
+// bytes for numValues. Length is the number of bytes the decoder wrote.
+// Capacity is often larger: the buffer comes from a pool sized for the
+// declared count, and bytes past the decoded length still hold an earlier
+// page. Slicing up to numValues would read those bytes back.
+func checkPageDataCapacity(kind Kind, typeLength, numValues int, values encoding.Values) error {
+	n := int64(numValues)
+	var need int64
+	switch kind {
+	case Boolean: // bit packed
+		need = (n + 7) / 8
+	case Int32, Float:
+		need = 4 * n
+	case Int64, Double:
+		need = 8 * n
+	case Int96:
+		need = 12 * n
+	case FixedLenByteArray:
+		need = int64(typeLength) * n
+	default:
+		return nil
+	}
+	data, _ := values.Data()
+	if int64(len(data)) < need {
+		return fmt.Errorf("page header declares %d values requiring %d bytes but decoded buffer holds only %d: %w", numValues, need, len(data), ErrCorrupted)
+	}
+	return nil
 }
 
 var _ Node = (*Column)(nil)

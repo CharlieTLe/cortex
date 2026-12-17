@@ -5,6 +5,7 @@ import (
 	"math"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -12,14 +13,64 @@ import (
 // Marshal converts a Go value to variant binary encoding, returning the
 // metadata and value byte slices.
 func Marshal(v any) (metadata, value []byte, err error) {
-	varVal, err := goToVariant(v)
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			rv = reflect.Value{}
+			break
+		}
+		rv = rv.Elem()
+	}
+
+	needsEncoder := false
+	switch rv.Kind() {
+	case reflect.Array, reflect.Slice:
+		needsEncoder = rv.Type().Elem().Kind() != reflect.Uint8 && rv.Len() != 0
+	case reflect.Map:
+		needsEncoder = rv.Len() != 0
+	case reflect.Struct:
+		needsEncoder = rv.Type() != reflect.TypeFor[time.Time]()
+	}
+
+	if !needsEncoder {
+		val, err := goToVariantReflect(rv)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Primitives and empty containers use an empty, sorted dictionary.
+		return []byte{0x11, 0, 0}, Encode(nil, val), nil
+	}
+
+	var b MetadataBuilder
+	enc := getEncoder(&b)
+
+	var start, end int
+	switch rv.Kind() {
+	case reflect.Array, reflect.Slice:
+		start, end, err = enc.encodeSliceArray(rv)
+	case reflect.Map:
+		start, end, err = enc.encodeMapObject(rv)
+	case reflect.Struct:
+		start, end, err = enc.encodeStructObject(rv)
+	}
 	if err != nil {
+		releaseEncoder(enc)
 		return nil, nil, err
 	}
-	var b MetadataBuilder
-	valueBytes := Encode(&b, varVal)
+	valueBytes := make([]byte, end-start)
+	copy(valueBytes, enc.scratch[start:end])
+
+	releaseEncoder(enc)
+
 	_, metadataBytes := b.Build()
 	return metadataBytes, valueBytes, nil
+}
+
+// ValueOf converts a Go value to a variant Value without encoding it. It is
+// useful for callers that need to inspect or partially encode the value,
+// such as shredded variant writers.
+func ValueOf(v any) (Value, error) {
+	return goToVariant(v)
 }
 
 // Unmarshal decodes variant binary data into a Go value.
@@ -35,7 +86,10 @@ func Unmarshal(metadata, value []byte) (any, error) {
 	return v.GoValue(), nil
 }
 
-// goToVariant converts a Go value to a variant Value.
+// goToVariant converts a Go value to a variant Value. This tree walk backs
+// ValueOf, whose callers need the Value tree to make per-field decisions
+// before encoding. Marshal also uses it for primitives and empty containers,
+// and uses encodeReflect for other values. The two must map Go types identically.
 func goToVariant(v any) (Value, error) {
 	if v == nil {
 		return Null(), nil
@@ -48,19 +102,22 @@ func goToVariantReflect(rv reflect.Value) (Value, error) {
 		return Null(), nil
 	}
 
-	// Dereference pointers/interfaces
-	for rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Interface {
+	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
 			return Null(), nil
 		}
 		rv = rv.Elem()
 	}
 
-	// Check concrete types first
+	// uuid.UUID and time.Time must be recognized before the Kind switch:
+	// uuid.UUID is a [16]byte array and time.Time a struct with no exported
+	// fields, so the generic cases would mishandle them.
 	iface := rv.Interface()
 	switch val := iface.(type) {
 	case uuid.UUID:
 		return UUID(val), nil
+	case time.Time:
+		return timeToVariant(val), nil
 	}
 
 	switch rv.Kind() {
@@ -94,15 +151,19 @@ func goToVariantReflect(rv reflect.Value) (Value, error) {
 		return String(rv.String()), nil
 	case reflect.Slice:
 		if rv.Type().Elem().Kind() == reflect.Uint8 {
-			// []byte
 			return Binary(rv.Bytes()), nil
 		}
 		return goSliceToArray(rv)
 	case reflect.Array:
-		if rv.Type() == reflect.TypeFor[uuid.UUID]() {
-			var u uuid.UUID
-			reflect.ValueOf(&u).Elem().Set(rv)
-			return UUID(u), nil
+		// Byte arrays (including [16]byte) map to Binary. uuid.UUID is
+		// handled above via its concrete type; without a logical UUID
+		// annotation a fixed-length byte array is just bytes.
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			b := make([]byte, rv.Len())
+			for i := range b {
+				b[i] = byte(rv.Index(i).Uint())
+			}
+			return Binary(b), nil
 		}
 		return goSliceToArray(rv)
 	case reflect.Map:
@@ -166,6 +227,18 @@ func goStructToObject(rv reflect.Value) (Value, error) {
 		fields = append(fields, Field{Name: name, Value: val})
 	}
 	return MakeObject(fields), nil
+}
+
+// timeToVariant converts a time.Time to a timestamp variant value. The
+// timestamp is stored with time zone (isAdjustedToUTC), which is the natural
+// mapping for time.Time since it represents an instant. Nanosecond precision
+// is used when the value has sub-microsecond components and fits in the
+// nanosecond timestamp range; microsecond precision otherwise.
+func timeToVariant(t time.Time) Value {
+	if t.Nanosecond()%1000 != 0 && t.Year() >= 1678 && t.Year() <= 2261 {
+		return TimestampNanos(t.UnixNano())
+	}
+	return Timestamp(t.UnixMicro())
 }
 
 // fieldName returns the name to use for a struct field, checking variant and

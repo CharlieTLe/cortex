@@ -6,13 +6,23 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/parquet-go/bitpack/unsafecast"
 	"github.com/parquet-go/jsonlite"
+	"github.com/parquet-go/parquet-go/format"
 )
 
 var jsonNull jsonlite.Value
+
+// MAP entry writers look up the key and value by their parquet field names.
+type jsonMapEntry struct {
+	Key   string          `parquet:"key"`
+	Value *jsonlite.Value `parquet:"value"`
+}
+
+var jsonMapScratchPool = sync.Pool{New: func() any { return new(jsonMapEntry) }}
 
 func init() {
 	v, _ := jsonlite.Parse("null")
@@ -29,7 +39,7 @@ func jsonParse(data []byte) (*jsonlite.Value, error) {
 func writeJSONToLeaf(col ColumnBuffer, levels columnLevels, val *jsonlite.Value, node Node) {
 	typ := node.Type()
 	if typ.Kind() == ByteArray {
-		if logicalType := typ.LogicalType(); logicalType != nil && logicalType.Json != nil {
+		if logicalType := typ.LogicalType(); logicalTypeIs[*format.JsonType](logicalType) {
 			writeJSONToByteArray(col, levels, val, node)
 			return
 		}
@@ -76,6 +86,34 @@ func writeJSONToGroup(columns []ColumnBuffer, levels columnLevels, val *jsonlite
 	}
 }
 
+// writeJSONToMap writes a JSON object as map entries. Null and an empty
+// object write no entries. The pooled struct's first field is the string key
+// and its second field is the *jsonlite.Value.
+func writeJSONToMap(columns []ColumnBuffer, levels columnLevels, val *jsonlite.Value, writeValue writeValueFunc, zero reflect.Value, elemPool *sync.Pool) {
+	if val == nil || val.Kind() == jsonlite.Null || (val.Kind() == jsonlite.Object && val.Len() == 0) {
+		writeValue(columns, levels, zero)
+		return
+	}
+	if val.Kind() != jsonlite.Object {
+		panic(fmt.Errorf("cannot write JSON value to map column"))
+	}
+
+	entry := elemPool.Get().(*jsonMapEntry)
+	defer func() {
+		*entry = jsonMapEntry{}
+		elemPool.Put(entry)
+	}()
+	elem := reflect.ValueOf(entry).Elem()
+	levels.repetitionDepth++
+	levels.definitionLevel++
+	for k, v := range val.Object {
+		entry.Key = k
+		entry.Value = v
+		writeValue(columns, levels, elem)
+		levels.repetitionLevel = levels.repetitionDepth
+	}
+}
+
 func writeJSONToRepeated(columns []ColumnBuffer, levels columnLevels, val *jsonlite.Value, elementWriter writeValueFunc) {
 	if val.Kind() == jsonlite.Array {
 		if val.Len() == 0 {
@@ -103,8 +141,8 @@ func writeJSONString(col ColumnBuffer, levels columnLevels, str string, node Nod
 	typ := node.Type()
 
 	if logicalType := typ.LogicalType(); logicalType != nil {
-		switch {
-		case logicalType.Timestamp != nil:
+		switch logicalType.Value.(type) {
+		case *format.TimestampType:
 			t, err := time.Parse(time.RFC3339, str)
 			if err != nil {
 				panic(fmt.Errorf("cannot parse JSON string %q as timestamp: %w", str, err))
@@ -112,7 +150,7 @@ func writeJSONString(col ColumnBuffer, levels columnLevels, str string, node Nod
 			writeTime(col, levels, t, node)
 			return
 
-		case logicalType.Date != nil:
+		case *format.DateType:
 			t, err := time.Parse("2006-01-02", str)
 			if err != nil {
 				panic(fmt.Errorf("cannot parse JSON string %q as date: %w", str, err))
@@ -120,7 +158,7 @@ func writeJSONString(col ColumnBuffer, levels columnLevels, str string, node Nod
 			writeTime(col, levels, t, node)
 			return
 
-		case logicalType.Time != nil:
+		case *format.TimeType:
 			t, err := time.Parse("15:04:05.000000000", str)
 			if err != nil {
 				panic(fmt.Errorf("cannot parse JSON string %q as time: %w", str, err))
@@ -132,7 +170,7 @@ func writeJSONString(col ColumnBuffer, levels columnLevels, str string, node Nod
 			writeDuration(col, levels, d, node)
 			return
 
-		case logicalType.UUID != nil:
+		case *format.UUIDType:
 			// Only parse UUID strings when writing to binary UUID columns
 			// (FIXED_LEN_BYTE_ARRAY with 16 bytes). If writing to a STRING
 			// column with UUID logical type, write the string as-is.
@@ -149,8 +187,8 @@ func writeJSONNumber(col ColumnBuffer, levels columnLevels, num json.Number, nod
 	str := num.String()
 
 	if logicalType := typ.LogicalType(); logicalType != nil {
-		switch {
-		case logicalType.Timestamp != nil:
+		switch logicalType.Value.(type) {
+		case *format.TimestampType:
 			// Interpret number as seconds since Unix epoch (with sub-second precision)
 			f, err := num.Float64()
 			if err != nil {
@@ -161,7 +199,7 @@ func writeJSONNumber(col ColumnBuffer, levels columnLevels, num json.Number, nod
 			writeTime(col, levels, t, node)
 			return
 
-		case logicalType.Date != nil:
+		case *format.DateType:
 			// Interpret number as seconds since Unix epoch
 			i, err := num.Int64()
 			if err != nil {
@@ -171,7 +209,7 @@ func writeJSONNumber(col ColumnBuffer, levels columnLevels, num json.Number, nod
 			writeTime(col, levels, t, node)
 			return
 
-		case logicalType.Time != nil:
+		case *format.TimeType:
 			// Interpret number as seconds since midnight
 			f, err := num.Float64()
 			if err != nil {

@@ -5,7 +5,7 @@
 <!-- Badges: release & docker images  -->
 <!-- Badges: code quality  -->
 <!-- Badges: license & compliance -->
-[![Release][release-badge]][release-url] [![Go Report Card][gocard-badge]][gocard-url] [![CodeFactor Grade][codefactor-badge]][codefactor-url] [![License][license-badge]][license-url]
+[![Release][release-badge]][release-url] [![CodeFactor Grade][codefactor-badge]][codefactor-url] [![License][license-badge]][license-url]
 <!-- Badges: documentation & support -->
 <!-- Badges: others & stats -->
 [![GoDoc][godoc-badge]][godoc-url] [![Discord Channel][discord-badge]][discord-url] [![go version][goversion-badge]][goversion-url] ![Top language][top-badge] ![Commits since latest release][commits-badge]
@@ -60,7 +60,7 @@ It also provides convenient extensions to go-openapi users.
   - ipv6
   - uri
 - [x] swagger 2.0 format extensions
-  - binary
+  - binary (any sequence of octets, kept as the transport delivers them; never base64-decoded)
   - byte (e.g. base64 encoded string)
   - date (e.g. "1970-01-01")
   - password
@@ -213,8 +213,6 @@ Maintainers can cut a new release by either:
 [gomod-badge]: https://badge.fury.io/go/github.com%2Fgo-openapi%2Fstrfmt.svg
 [gomod-url]: https://badge.fury.io/go/github.com%2Fgo-openapi%2Fstrfmt
 <!-- Badges: code quality  -->
-[gocard-badge]: https://goreportcard.com/badge/github.com/go-openapi/strfmt
-[gocard-url]: https://goreportcard.com/report/github.com/go-openapi/strfmt
 [codefactor-badge]: https://img.shields.io/codefactor/grade/github/go-openapi/strfmt
 [codefactor-url]: https://www.codefactor.io/repository/github/go-openapi/strfmt
 <!-- Badges: documentation & support -->

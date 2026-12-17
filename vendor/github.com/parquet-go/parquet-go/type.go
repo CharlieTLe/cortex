@@ -210,7 +210,7 @@ type Type interface {
 // EqualTypes returns true if type1 and type2 are equal.
 //
 // Types are considered equal if they have the same Kind, Length, and LogicalType.
-// The comparison uses reflect.DeepEqual for LogicalType comparison.
+// An omitted geospatial CRS compares equal to the default CRS.
 //
 // Note: This function is designed for leaf types. For complex group types like
 // MAP and LIST, use EqualNodes instead, as those types require structural comparison
@@ -228,7 +228,18 @@ func equalLength(type1, type2 Type) bool {
 }
 
 func equalLogicalTypes(type1, type2 Type) bool {
-	return reflect.DeepEqual(type1.LogicalType(), type2.LogicalType())
+	a, b := type1.LogicalType(), type2.LogicalType()
+	switch t := logicalTypeValueOf(a).(type) {
+	case *format.GeometryType:
+		if u, ok := logicalTypeOf[*format.GeometryType](b); ok && t != nil && u != nil {
+			return effectiveCRS(t.CRS) == effectiveCRS(u.CRS)
+		}
+	case *format.GeographyType:
+		if u, ok := logicalTypeOf[*format.GeographyType](b); ok && t != nil && u != nil {
+			return effectiveCRS(t.CRS) == effectiveCRS(u.CRS) && t.Algorithm == u.Algorithm
+		}
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 var (
@@ -242,10 +253,36 @@ var (
 	NullType      Type = &nullType{}
 )
 
+// logicalTypeOf returns the annotation carried by lt if it is of type T. A nil
+// lt, or one carrying a different annotation, yields ok=false.
+func logicalTypeOf[T format.LogicalTypeValue](lt *format.LogicalType) (T, bool) {
+	if lt == nil {
+		var zero T
+		return zero, false
+	}
+	v, ok := lt.Value.(T)
+	return v, ok
+}
+
+// logicalTypeIs reports whether lt carries a T annotation.
+func logicalTypeIs[T format.LogicalTypeValue](lt *format.LogicalType) bool {
+	_, ok := logicalTypeOf[T](lt)
+	return ok
+}
+
+// logicalTypeValueOf returns the annotation carried by lt, or nil when lt is
+// nil. It is the nil-safe way to reach lt.Value for a type switch.
+func logicalTypeValueOf(lt *format.LogicalType) format.LogicalTypeValue {
+	if lt == nil {
+		return nil
+	}
+	return lt.Value
+}
+
 // In the current parquet version supported by this library, only type-defined
 // orders are supported.
 var typeDefinedColumnOrder = format.ColumnOrder{
-	TypeOrder: new(format.TypeDefinedOrder),
+	Value: new(format.TypeDefinedOrder),
 }
 
 var physicalTypes = [...]format.Type{

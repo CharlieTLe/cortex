@@ -93,6 +93,11 @@ func (v *onceValue[T]) load(f func() *T) *T {
 // values describe the options, with the first one defining the name of the
 // parquet column.
 //
+// UUID values from github.com/google/uuid are mapped to the UUID logical type.
+// With Go 1.27 or later, standard library uuid.UUID values are also mapped to
+// UUID. Pointers to either type produce optional UUID columns. No uuid tag is
+// needed for these types.
+//
 // The following options are also supported in the "parquet" struct tag:
 //
 //	optional     | make the parquet column optional (any type)
@@ -229,7 +234,7 @@ func NewSchema(name string, root Node) *Schema {
 }
 
 func dereference(t reflect.Type) reflect.Type {
-	for t.Kind() == reflect.Ptr {
+	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	return t
@@ -250,7 +255,11 @@ func makeReconstructFunc(node Node) (reconstruct reconstructFunc) {
 		return schema.lazyLoadFuncs().reconstruct
 	}
 	if !node.Leaf() {
-		_, reconstruct = reconstructFuncOf(0, node)
+		name := ""
+		if field, ok := node.(Field); ok {
+			name = field.Name()
+		}
+		_, reconstruct = reconstructFuncOf(0, node, name)
 	}
 	return reconstruct
 }
@@ -349,7 +358,7 @@ func (s *Schema) Deconstruct(row Row, value any) Row {
 	}
 
 	v := reflect.ValueOf(value)
-	for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 		if v.IsNil() {
 			v = reflect.Value{}
 			break
@@ -372,31 +381,26 @@ func (s *Schema) Reconstruct(value any, row Row) error {
 	if !v.IsValid() {
 		panic("cannot reconstruct row into go value of type <nil>")
 	}
-	if v.Kind() != reflect.Ptr {
+	if v.Kind() != reflect.Pointer {
 		panic("cannot reconstruct row into go value of non-pointer type " + v.Type().String())
 	}
 	if v.IsNil() {
 		panic("cannot reconstruct row into nil pointer of type " + v.Type().String())
 	}
-	for v.Kind() == reflect.Ptr {
+	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			v.Set(reflect.New(v.Type().Elem()))
 		}
 		v = v.Elem()
 	}
 
-	b := valuesSliceBufferPool.Get(
-		func() *valuesSliceBuffer {
-			return &valuesSliceBuffer{
-				values: make([][]Value, 0, 64),
-			}
-		},
-		func(v *valuesSliceBuffer) { v.values = v.values[:0] },
-	)
+	b := acquireValuesSliceBuffer()
 
 	state := s.lazyLoadState()
 	funcs := s.lazyLoadFuncs()
 	columns := b.reserve(len(state.columns))
+	// Missing columns must not reuse values left in the pooled buffer.
+	clear(columns)
 	row.Range(func(columnIndex int, columnValues []Value) bool {
 		if columnIndex < len(columns) {
 			columns[columnIndex] = columnValues
@@ -410,7 +414,8 @@ func (s *Schema) Reconstruct(value any, row Row) error {
 }
 
 type valuesSliceBuffer struct {
-	values [][]Value
+	values   [][]Value
+	mapEntry reflect.Value // zeroed key/value scratch for map reconstruction
 }
 
 func (v *valuesSliceBuffer) reserve(n int) [][]Value {
@@ -431,6 +436,17 @@ func (v *valuesSliceBuffer) release() {
 }
 
 var valuesSliceBufferPool memory.Pool[valuesSliceBuffer]
+
+func acquireValuesSliceBuffer() *valuesSliceBuffer {
+	return valuesSliceBufferPool.Get(
+		func() *valuesSliceBuffer {
+			return &valuesSliceBuffer{
+				values: make([][]Value, 0, 64),
+			}
+		},
+		func(v *valuesSliceBuffer) { v.values = v.values[:0] },
+	)
+}
 
 // Lookup returns the leaf column at the given path.
 //
@@ -457,7 +473,9 @@ func (s *Schema) Lookup(path ...string) (LeafColumn, bool) {
 func (s *Schema) Columns() [][]string { return s.lazyLoadState().columns }
 
 // Comparator constructs a comparator function which orders rows according to
-// the list of sorting columns passed as arguments.
+// the list of sorting columns passed as arguments. Repeated values are compared
+// lexicographically: a shorter equal prefix sorts first ascending and last
+// descending.
 func (s *Schema) Comparator(sortingColumns ...SortingColumn) func(Row, Row) int {
 	return compareRowsFuncOf(s, sortingColumns)
 }
@@ -537,7 +555,7 @@ func appendStructFields(path []string, t reflect.Type, fields []reflect.StructFi
 			}
 		}
 
-		fieldIndex := index[:len(index):len(index)]
+		fieldIndex := slices.Clip(index)
 		fieldIndex = append(fieldIndex, i)
 
 		f.Offset += offset
@@ -580,21 +598,20 @@ func (s *structNode) Fields() []Field {
 	return fields
 }
 
-// fieldByIndex is like reflect.Value.FieldByIndex but returns the zero-value of
-// reflect.Value if one of the fields was a nil pointer instead of panicking.
+// fieldByIndex returns the field of v at the given index path. Pointers to
+// embedded structs along the path are followed, and allocated when nil; the
+// field itself is returned as is, so that an optional pointer field keeps the
+// distinction between nil (NULL) and a pointer to a zero value.
 func fieldByIndex(v reflect.Value, index []int) reflect.Value {
-	for _, i := range index {
-		if v = v.Field(i); v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
+	for _, i := range index[:len(index)-1] {
+		if v = v.Field(i); v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 			if v.IsNil() {
 				v.Set(reflect.New(v.Type().Elem()))
-				v = v.Elem()
-				break
-			} else {
-				v = v.Elem()
 			}
+			v = v.Elem()
 		}
 	}
-	return v
+	return v.Field(index[len(index)-1])
 }
 
 type structField struct {
@@ -609,7 +626,7 @@ func (f *structField) Value(base reflect.Value) reflect.Value {
 	switch base.Kind() {
 	case reflect.Map:
 		return base.MapIndex(reflect.ValueOf(&f.name).Elem())
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if base.IsNil() {
 			base.Set(reflect.New(base.Type().Elem()))
 		}
@@ -667,7 +684,7 @@ func forEachStructTagOption(sf reflect.StructField, do func(t reflect.Type, opti
 			option, tag = split(tag)
 			option, args = splitOptionArgs(option)
 			ft := sf.Type
-			if ft.Kind() == reflect.Ptr {
+			if ft.Kind() == reflect.Pointer {
 				ft = ft.Elem()
 			}
 			do(ft, option, args)
@@ -683,6 +700,10 @@ func nodeOf(path []string, t reflect.Type, tags parquetTags, tagReplacements []S
 		return UUID()
 	case reflect.TypeFor[time.Time]():
 		return Timestamp(Nanosecond)
+	default:
+		if isStdlibUUID(t) {
+			return UUID()
+		}
 	}
 
 	var n Node
@@ -711,7 +732,7 @@ func nodeOf(path []string, t reflect.Type, tags parquetTags, tagReplacements []S
 	case reflect.String:
 		n = String()
 
-	case reflect.Ptr:
+	case reflect.Pointer:
 		n = Optional(nodeOf(path, t.Elem(), noTags, tagReplacements))
 
 	case reflect.Slice:
@@ -750,7 +771,7 @@ func nodeOf(path []string, t reflect.Type, tags parquetTags, tagReplacements []S
 				}
 				n = FieldID(n, id)
 			default:
-				throwUnknownTag(t, "map", option)
+				throwUnknownTag(t, "map", joinOptionArgs(option, args))
 			}
 		})
 
@@ -769,10 +790,10 @@ func nodeOf(path []string, t reflect.Type, tags parquetTags, tagReplacements []S
 }
 
 func split(s string) (head, tail string) {
-	if i := strings.IndexByte(s, ','); i < 0 {
+	if before, after, ok := strings.Cut(s, ","); !ok {
 		head = s
 	} else {
-		head, tail = s[:i], s[i+1:]
+		head, tail = before, after
 	}
 	return
 }
@@ -786,6 +807,17 @@ func splitOptionArgs(s string) (option, args string) {
 		args = "()"
 	}
 	return
+}
+
+// joinOptionArgs is the inverse of splitOptionArgs for the purpose of
+// rendering a tag back to the user. splitOptionArgs returns args="()" as
+// a sentinel meaning "no parens in the source"; we drop it here so plain
+// options don't render as "foo()" in panic messages.
+func joinOptionArgs(option, args string) string {
+	if args == "()" {
+		return option
+	}
+	return option + args
 }
 
 func parseDecimalArgs(args string) (scale, precision int, err error) {
@@ -1046,7 +1078,7 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 			case "split":
 				kind := t.Kind()
 				baseType := t
-				if kind == reflect.Ptr {
+				if kind == reflect.Pointer {
 					kind = t.Elem().Kind()
 					baseType = t.Elem()
 				}
@@ -1069,7 +1101,15 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 					if t == reflect.TypeFor[json.RawMessage]() {
 						throwInvalidTag(t, name, option)
 					}
-					element := makeNodeOf(append(path, "list", "element"), t.Elem(), t.Name(), tags.getListElementNodeTags(), tagReplacements)
+					elementTags := tags.getListElementNodeTags()
+					if elem := t.Elem(); elem.Kind() == reflect.Slice && elem.Elem().Kind() != reflect.Uint8 && !strings.Contains(elementTags.parquet, "list") {
+						// A nested slice under a list is itself a list: recurse the
+						// list option implicitly so any nesting depth is expressible
+						// with a single `list` tag on the field. An explicit
+						// parquet-element tag still takes precedence.
+						elementTags.parquet += ",list"
+					}
+					element := makeNodeOf(append(path, "list", "element"), t.Elem(), t.Name(), elementTags, tagReplacements)
 					setNode(element)
 					setList()
 				default:
@@ -1113,7 +1153,7 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 					}
 					return nil
 				}
-				if t.Kind() == reflect.Ptr {
+				if t.Kind() == reflect.Pointer {
 					baseType := decimalBaseType(t.Elem())
 					if baseType == nil {
 						throwInvalidTag(t, name, option)
@@ -1149,7 +1189,7 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 				switch t.Kind() {
 				case reflect.Int32:
 					setNode(Date())
-				case reflect.Ptr:
+				case reflect.Pointer:
 					elem := t.Elem()
 					switch {
 					case elem == reflect.TypeFor[time.Time]():
@@ -1197,7 +1237,7 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 							throwInvalidTag(t, name, option+args)
 						}
 						setNode(TimeAdjusted(timeUnit, adjusted))
-					case reflect.Ptr:
+					case reflect.Pointer:
 						// Support *time.Duration with time tag
 						if t.Elem() == reflect.TypeFor[time.Duration]() {
 							timeUnit, adjusted, err := parseTimestampArgs(args)
@@ -1225,7 +1265,7 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 						throwInvalidTag(t, name, option+args)
 					}
 					setNode(TimestampAdjusted(timeUnit, adjusted))
-				case reflect.Ptr:
+				case reflect.Pointer:
 					elem := t.Elem()
 					switch {
 					case elem == reflect.TypeFor[time.Time]():
@@ -1258,7 +1298,7 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 
 			case "interval":
 				switch {
-				case t == reflect.TypeOf(Interval{}):
+				case t == reflect.TypeFor[Interval]():
 					setNode(IntervalNode())
 				case t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8 && t.Len() == 12:
 					setNode(IntervalNode())
@@ -1272,13 +1312,13 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 					throwInvalidTag(t, name, option+args)
 				}
 				kind := t.Kind()
-				if kind == reflect.Ptr {
+				if kind == reflect.Pointer {
 					kind = t.Elem().Kind()
 				}
 				switch kind {
 				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 					reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-					if t.Kind() == reflect.Ptr {
+					if t.Kind() == reflect.Pointer {
 						setNode(Optional(Int(bitWidth)))
 					} else {
 						setNode(Int(bitWidth))
@@ -1293,13 +1333,13 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 					throwInvalidTag(t, name, option+args)
 				}
 				kind := t.Kind()
-				if kind == reflect.Ptr {
+				if kind == reflect.Pointer {
 					kind = t.Elem().Kind()
 				}
 				switch kind {
 				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 					reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-					if t.Kind() == reflect.Ptr {
+					if t.Kind() == reflect.Pointer {
 						setNode(Optional(Uint(bitWidth)))
 					} else {
 						setNode(Uint(bitWidth))
@@ -1327,6 +1367,8 @@ func makeNodeOf(path []string, t reflect.Type, name string, tags parquetTags, ta
 					throwInvalidTag(t, name, option+args)
 				}
 				setNode(Geography(crs, alg))
+			default:
+				throwUnknownTag(t, name, joinOptionArgs(option, args))
 			}
 		})
 	}
@@ -1390,6 +1432,7 @@ func forEachTagOption(tags []string, do func(option, args string)) {
 			option, tag = split(tag)
 			var args string
 			option, args = splitOptionArgs(option)
+			option = strings.TrimSpace(option)
 			do(option, args)
 		}
 	}
