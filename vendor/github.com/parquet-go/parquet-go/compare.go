@@ -1,6 +1,7 @@
 package parquet
 
 import (
+	"bytes"
 	"encoding/binary"
 
 	"github.com/parquet-go/parquet-go/deprecated"
@@ -181,28 +182,22 @@ func lessBE128(v1, v2 *[16]byte) bool {
 func compareRowsFuncOf(schema *Schema, sortingColumns []SortingColumn) func(Row, Row) int {
 	leafColumns := make([]leafColumn, len(sortingColumns))
 	canCompareRows := true
+	repeated := false
 
 	forEachLeafColumnOf(schema, func(leaf leafColumn) {
-		if leaf.maxRepetitionLevel > 0 {
-			canCompareRows = false
-		}
+		repeated = repeated || leaf.maxRepetitionLevel > 0
 
 		if sortingIndex := searchSortingColumn(sortingColumns, leaf.path); sortingIndex < len(sortingColumns) {
 			leafColumns[sortingIndex] = leaf
-
-			if leaf.maxDefinitionLevel > 0 {
+			if repeated {
 				canCompareRows = false
 			}
 		}
 	})
 
-	// This is an optimization for the common case where rows
-	// are sorted by non-optional, non-repeated columns.
-	//
-	// The sort function can make the assumption that it will
-	// find the column value at the current column index, and
-	// does not need to scan the rows looking for values with
-	// a matching column index.
+	// Each non-repeated column contributes exactly one value, including nulls.
+	// Until the first repeated column, row indexes therefore match column
+	// indexes. Repeated columns after the sorting columns do not affect this.
 	if canCompareRows {
 		return compareRowsFuncOfColumnIndexes(leafColumns, sortingColumns)
 	}
@@ -226,12 +221,170 @@ func compareRowsFuncOfIndexColumns(compareFuncs []func(Row, Row) int) func(Row, 
 
 //go:noinline
 func compareRowsFuncOfIndexAscending(columnIndex uint16, typ Type) func(Row, Row) int {
-	return func(row1, row2 Row) int { return typ.Compare(row1[columnIndex], row2[columnIndex]) }
+	switch t := typ.(type) {
+	case int32Type:
+		return func(row1, row2 Row) int {
+			return compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+		}
+	case uint32Type:
+		return func(row1, row2 Row) int {
+			return compareUint32(row1[columnIndex].uint32(), row2[columnIndex].uint32())
+		}
+	case int64Type:
+		return func(row1, row2 Row) int {
+			return compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+		}
+	case uint64Type:
+		return func(row1, row2 Row) int {
+			return compareUint64(row1[columnIndex].uint64(), row2[columnIndex].uint64())
+		}
+	case floatType:
+		return func(row1, row2 Row) int {
+			return compareFloat32(row1[columnIndex].float(), row2[columnIndex].float())
+		}
+	case doubleType:
+		return func(row1, row2 Row) int {
+			return compareFloat64(row1[columnIndex].double(), row2[columnIndex].double())
+		}
+	case booleanType:
+		return func(row1, row2 Row) int {
+			return compareBool(row1[columnIndex].boolean(), row2[columnIndex].boolean())
+		}
+	case byteArrayType, *stringType, fixedLenByteArrayType, *enumType, *geographyType, *bsonType, *geometryType, *jsonType:
+		return func(row1, row2 Row) int {
+			return bytes.Compare(row1[columnIndex].byteArray(), row2[columnIndex].byteArray())
+		}
+	case be128Type, *uuidType:
+		return func(row1, row2 Row) int {
+			return compareBE128(row1[columnIndex].be128(), row2[columnIndex].be128())
+		}
+	case *dateType:
+		return func(row1, row2 Row) int {
+			return compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+		}
+	case *timestampType:
+		return func(row1, row2 Row) int {
+			return compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+		}
+	case *timeType:
+		if t.useInt32() {
+			return func(row1, row2 Row) int {
+				return compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+			}
+		} else {
+			return func(row1, row2 Row) int {
+				return compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+			}
+		}
+	case *intType:
+		if t.BitWidth == 64 {
+			if t.IsSigned {
+				return func(row1, row2 Row) int {
+					return compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+				}
+			} else {
+				return func(row1, row2 Row) int {
+					return compareUint64(row1[columnIndex].uint64(), row2[columnIndex].uint64())
+				}
+			}
+		} else {
+			if t.IsSigned {
+				return func(row1, row2 Row) int {
+					return compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+				}
+			} else {
+				return func(row1, row2 Row) int {
+					return compareUint32(row1[columnIndex].uint32(), row2[columnIndex].uint32())
+				}
+			}
+		}
+	default:
+		return func(row1, row2 Row) int { return typ.Compare(row1[columnIndex], row2[columnIndex]) }
+	}
 }
 
 //go:noinline
 func compareRowsFuncOfIndexDescending(columnIndex uint16, typ Type) func(Row, Row) int {
-	return func(row1, row2 Row) int { return -typ.Compare(row1[columnIndex], row2[columnIndex]) }
+	switch t := typ.(type) {
+	case int32Type:
+		return func(row1, row2 Row) int {
+			return -compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+		}
+	case uint32Type:
+		return func(row1, row2 Row) int {
+			return -compareUint32(row1[columnIndex].uint32(), row2[columnIndex].uint32())
+		}
+	case int64Type:
+		return func(row1, row2 Row) int {
+			return -compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+		}
+	case uint64Type:
+		return func(row1, row2 Row) int {
+			return -compareUint64(row1[columnIndex].uint64(), row2[columnIndex].uint64())
+		}
+	case floatType:
+		return func(row1, row2 Row) int {
+			return -compareFloat32(row1[columnIndex].float(), row2[columnIndex].float())
+		}
+	case doubleType:
+		return func(row1, row2 Row) int {
+			return -compareFloat64(row1[columnIndex].double(), row2[columnIndex].double())
+		}
+	case booleanType:
+		return func(row1, row2 Row) int {
+			return -compareBool(row1[columnIndex].boolean(), row2[columnIndex].boolean())
+		}
+	case byteArrayType, *stringType, fixedLenByteArrayType, *enumType, *geographyType, *bsonType, *geometryType, *jsonType:
+		return func(row1, row2 Row) int {
+			return -bytes.Compare(row1[columnIndex].byteArray(), row2[columnIndex].byteArray())
+		}
+	case be128Type, *uuidType:
+		return func(row1, row2 Row) int {
+			return -compareBE128(row1[columnIndex].be128(), row2[columnIndex].be128())
+		}
+	case *dateType:
+		return func(row1, row2 Row) int {
+			return -compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+		}
+	case *timestampType:
+		return func(row1, row2 Row) int {
+			return -compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+		}
+	case *timeType:
+		if t.useInt32() {
+			return func(row1, row2 Row) int {
+				return -compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+			}
+		} else {
+			return func(row1, row2 Row) int {
+				return -compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+			}
+		}
+	case *intType:
+		if t.BitWidth == 64 {
+			if t.IsSigned {
+				return func(row1, row2 Row) int {
+					return -compareInt64(row1[columnIndex].int64(), row2[columnIndex].int64())
+				}
+			} else {
+				return func(row1, row2 Row) int {
+					return -compareUint64(row1[columnIndex].uint64(), row2[columnIndex].uint64())
+				}
+			}
+		} else {
+			if t.IsSigned {
+				return func(row1, row2 Row) int {
+					return -compareInt32(row1[columnIndex].int32(), row2[columnIndex].int32())
+				}
+			} else {
+				return func(row1, row2 Row) int {
+					return -compareUint32(row1[columnIndex].uint32(), row2[columnIndex].uint32())
+				}
+			}
+		}
+	default:
+		return func(row1, row2 Row) int { return -typ.Compare(row1[columnIndex], row2[columnIndex]) }
+	}
 }
 
 //go:noinline
@@ -247,6 +400,10 @@ func compareRowsFuncOfColumnIndexes(leafColumns []leafColumn, sortingColumns []S
 		} else {
 			compareFuncs[sortingIndex] = compareRowsFuncOfIndexAscending(leaf.columnIndex, typ)
 		}
+
+		if leaf.maxDefinitionLevel > 0 {
+			compareFuncs[sortingIndex] = compareRowsFuncOfIndexOptional(leaf.columnIndex, sortingColumn.NullsFirst(), compareFuncs[sortingIndex])
+		}
 	}
 
 	switch len(compareFuncs) {
@@ -259,19 +416,42 @@ func compareRowsFuncOfColumnIndexes(leafColumns []leafColumn, sortingColumns []S
 	}
 }
 
+func compareRowsFuncOfIndexOptional(columnIndex uint16, nullsFirst bool, compare func(Row, Row) int) func(Row, Row) int {
+	nullOrder := 1
+	if nullsFirst {
+		nullOrder = -1
+	}
+	return func(row1, row2 Row) int {
+		null1 := row1[columnIndex].IsNull()
+		null2 := row2[columnIndex].IsNull()
+		switch {
+		case null1 && null2:
+			return 0
+		case null1:
+			return nullOrder
+		case null2:
+			return -nullOrder
+		default:
+			return compare(row1, row2)
+		}
+	}
+}
+
 var columnPool memory.Pool[[][2]int32]
 
 //go:noinline
 func compareRowsFuncOfColumnValues(leafColumns []leafColumn, sortingColumns []SortingColumn) func(Row, Row) int {
 	highestColumnIndex := uint16(0)
 	columnIndexes := make([]uint16, len(sortingColumns))
+	descending := make([]bool, len(sortingColumns))
 	compareFuncs := make([]func(Value, Value) int, len(sortingColumns))
 
 	for sortingIndex, sortingColumn := range sortingColumns {
 		leaf := leafColumns[sortingIndex]
 		compare := leaf.node.Type().Compare
 
-		if sortingColumn.Descending() {
+		descending[sortingIndex] = sortingColumn.Descending()
+		if descending[sortingIndex] {
 			compare = CompareDescending(compare)
 		}
 
@@ -336,9 +516,15 @@ func compareRowsFuncOfColumnValues(leafColumns []leafColumn, sortingColumns []So
 			}
 
 			if i1 < len(values1) {
+				if descending[i] {
+					return -1
+				}
 				return +1
 			}
 			if i2 < len(values2) {
+				if descending[i] {
+					return +1
+				}
 				return -1
 			}
 		}

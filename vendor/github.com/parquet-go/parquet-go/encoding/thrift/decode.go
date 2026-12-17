@@ -1,7 +1,6 @@
 package thrift
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"maps"
@@ -18,8 +17,11 @@ import (
 //
 // As an optimization, the value passed in v may be reused across multiple calls
 // to Unmarshal, allowing the function to reuse objects referenced by pointer
-// fields of struct values. When reusing objects, the application is responsible
-// for resetting the state of v before calling Unmarshal again.
+// fields of struct values: non-nil pointer fields present in the input have
+// their pointed-to value zeroed and decoded in place, and pointer fields
+// absent from the input are set to nil. When reusing objects, the application
+// remains responsible for resetting non-pointer state of v (scalars, strings,
+// and slice lengths) before calling Unmarshal again.
 func Unmarshal(p Protocol, b []byte, v any) error {
 	pr := p.NewReaderFromBytes(slices.Clone(b))
 
@@ -47,7 +49,7 @@ func (d *Decoder) Decode(v any) error {
 	t := reflect.TypeOf(v)
 	p := reflect.ValueOf(v)
 
-	if t.Kind() != reflect.Ptr {
+	if t.Kind() != reflect.Pointer {
 		panic("thrift.(*Decoder).Decode: expected pointer type but got " + t.String())
 	}
 
@@ -108,6 +110,10 @@ func DecodeFuncOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 		return f
 	}
 
+	if isUnion(t) {
+		return decodeFuncUnionOf(t, seen)
+	}
+
 	// Check if type implements Value interface first
 	if t.Implements(valueType) {
 		zv := reflect.Zero(t).Interface().(Value)
@@ -141,7 +147,7 @@ func DecodeFuncOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 		f = decodeFuncMapOf(t, seen)
 	case reflect.Struct:
 		f = decodeFuncStructOf(t, seen)
-	case reflect.Ptr:
+	case reflect.Pointer:
 		f = decodeFuncPtrOf(t, seen)
 	default:
 		panic("type cannot be decoded in thrift: " + t.String())
@@ -242,31 +248,56 @@ func decodeFuncSliceOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 			l.Type = BOOL
 		}
 
+		size := int(l.Size)
+		if err := checkCount(r, "list size", size, 1); err != nil {
+			return err
+		}
+
 		// TODO: implement type conversions?
 		if typ != l.Type {
 			if flags.Have(Strict) {
 				return &TypeMismatch{item: "list item", Expect: typ, Found: l.Type}
 			}
+			return skipListItems(r, l)
+		}
+
+		flags = flags.Only(decodeFlags)
+		if size <= maxContainerPrealloc || v.Cap() >= size {
+			if v.IsNil() {
+				v.Set(reflect.MakeSlice(t, size, size))
+			} else if v.Cap() >= size {
+				v.SetLen(size)
+			} else {
+				v.Grow(size - v.Len())
+				v.SetLen(size)
+			}
+			for i := range size {
+				if err := dec(r, v.Index(i), flags); err != nil {
+					return with(dontExpectEOF(err), &decodeErrorList{cause: l, index: i})
+				}
+			}
 			return nil
 		}
 
-		size := int(l.Size)
-		if v.IsNil() {
-			v.Set(reflect.MakeSlice(t, size, size))
-		} else if v.Cap() >= size {
-			v.SetLen(size)
-		} else {
-			v.Grow(size - v.Len())
-			v.SetLen(size)
+		hint := maxContainerPrealloc
+		if v.Cap() > hint {
+			hint = v.Cap()
 		}
-		flags = flags.Only(decodeFlags)
-
+		if v.IsNil() || v.Cap() < hint {
+			v.Set(reflect.MakeSlice(t, 0, hint))
+		} else {
+			v.SetLen(0)
+		}
 		for i := range size {
+			if v.Len() == v.Cap() {
+				extra := max(v.Cap(), 1)
+				v.Grow(extra)
+			}
+			v.SetLen(v.Len() + 1)
 			if err := dec(r, v.Index(i), flags); err != nil {
 				return with(dontExpectEOF(err), &decodeErrorList{cause: l, index: i})
 			}
 		}
-
 		return nil
 	}
 }
@@ -291,9 +322,14 @@ func decodeFuncMapOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 			return err
 		}
 
-		v.Set(reflect.MakeMapWithSize(mapType, int(m.Size)))
+		size := int(m.Size)
+		if err := checkCount(r, "map size", size, 2); err != nil {
+			return err
+		}
+		hint := min(size, maxContainerPrealloc)
+		v.Set(reflect.MakeMapWithSize(mapType, hint))
 
-		if m.Size == 0 { // empty map
+		if size == 0 { // empty map
 			return nil
 		}
 
@@ -302,21 +338,21 @@ func decodeFuncMapOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 			if flags.Have(Strict) {
 				return &TypeMismatch{item: "map key", Expect: keyType, Found: m.Key}
 			}
-			return nil
+			return skipMapItems(r, m)
 		}
 
 		if elemType != m.Value {
 			if flags.Have(Strict) {
 				return &TypeMismatch{item: "map value", Expect: elemType, Found: m.Value}
 			}
-			return nil
+			return skipMapItems(r, m)
 		}
 
 		tmpKey := reflect.New(key).Elem()
 		tmpElem := reflect.New(elem).Elem()
 		flags = flags.Only(decodeFlags)
 
-		for i := range int(m.Size) {
+		for i := range size {
 			if err := decodeKey(r, tmpKey, flags); err != nil {
 				return with(dontExpectEOF(err), &decodeErrorMap{cause: m, index: i})
 			}
@@ -352,9 +388,14 @@ func decodeFuncMapAsSetOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 			s.Type = BOOL
 		}
 
-		v.Set(reflect.MakeMapWithSize(t, int(s.Size)))
+		size := int(s.Size)
+		if err := checkCount(r, "set size", size, 1); err != nil {
+			return err
+		}
+		hint := min(size, maxContainerPrealloc)
+		v.Set(reflect.MakeMapWithSize(t, hint))
 
-		if s.Size == 0 {
+		if size == 0 {
 			return nil
 		}
 
@@ -363,13 +404,13 @@ func decodeFuncMapAsSetOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 			if flags.Have(Strict) {
 				return &TypeMismatch{item: "list item", Expect: typ, Found: s.Type}
 			}
-			return nil
+			return skipSetItems(r, s)
 		}
 
 		tmp := reflect.New(key).Elem()
 		flags = flags.Only(decodeFlags)
 
-		for i := range int(s.Size) {
+		for i := range size {
 			if err := dec(r, tmp, flags); err != nil {
 				return with(dontExpectEOF(err), &decodeErrorSet{cause: s, index: i})
 			}
@@ -383,21 +424,29 @@ func decodeFuncMapAsSetOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 
 type structDecoder struct {
 	fields   []structDecoderField
-	union    []int
 	minID    int16
-	zero     reflect.Value
 	required []uint64
+	// clears contains the indices (into fields) of pointer-typed and
+	// union-typed fields. Such fields absent from the input are zeroed
+	// after decoding, so that reusing a previously decoded value as the
+	// decode target produces the same result as decoding into a fresh
+	// value. Without this, stale pointers (or stale union members) from a
+	// previous decode would survive, which is invisible for regular
+	// optional fields but corrupts values where "which member is non-nil"
+	// carries meaning.
+	clears []int
 }
 
 func (dec *structDecoder) decode(r Reader, v reflect.Value, flags Flags) error {
 	flags = flags.Only(decodeFlags)
 	coalesceBool := flags.Have(coalesceBoolFields)
 
-	lastField := reflect.Value{}
-	union := len(dec.union) > 0
-	seen := make([]uint64, 1)
-	if len(dec.required) > len(seen) {
-		seen = make([]uint64, len(dec.required))
+	// seen tracks which of the (sparse, id-indexed) fields were observed
+	// in the input; required is sized to the same word count.
+	var seenBuf [4]uint64
+	seen := seenBuf[:]
+	if n := len(dec.required); n > len(seenBuf) {
+		seen = make([]uint64, n)
 	}
 
 	// Inlined readStruct loop to avoid closure overhead
@@ -424,7 +473,19 @@ decodeFields:
 		}
 
 		i := int(f.ID) - int(dec.minID)
-		if i < 0 || i >= len(dec.fields) || dec.fields[i].decode == nil {
+		var field *structDecoderField
+		if i >= 0 && i < len(dec.fields) && dec.fields[i].decode != nil {
+			field = &dec.fields[i]
+		}
+		// Unknown fields and (in non-strict mode) type-mismatched fields
+		// are consumed so the stream stays aligned, and left unseen: they
+		// were not decoded, so they must not satisfy the required check nor
+		// protect a stale pointer from the clearUnseen pass below.
+		// TODO: implement type conversions?
+		if field == nil || (f.Type != field.typ && !(f.Type == TRUE && field.typ == BOOL)) {
+			if field != nil && flags.Have(Strict) {
+				return &TypeMismatch{item: "field value", Expect: field.typ, Found: f.Type}
+			}
 			if err := skip(r, f.Type); err != nil {
 				return with(dontExpectEOF(err), &decodeErrorField{cause: f})
 			}
@@ -432,39 +493,22 @@ decodeFields:
 			numFields++
 			continue decodeFields
 		}
-		field := &dec.fields[i]
 		seen[i/64] |= 1 << (i % 64)
-
-		// TODO: implement type conversions?
-		if f.Type != field.typ && !(f.Type == TRUE && field.typ == BOOL) {
-			if flags.Have(Strict) {
-				return &TypeMismatch{item: "field value", Expect: field.typ, Found: f.Type}
-			}
-			lastFieldID = f.ID
-			numFields++
-			continue decodeFields
-		}
 
 		x := v
 		for _, i := range field.index {
-			if x.Kind() == reflect.Ptr {
+			if x.Kind() == reflect.Pointer {
 				x = x.Elem()
 			}
-			if x = x.Field(i); x.Kind() == reflect.Ptr {
+			if x = x.Field(i); x.Kind() == reflect.Pointer {
 				if x.IsNil() {
 					x.Set(reflect.New(x.Type().Elem()))
 				}
 			}
 		}
 
-		if union {
-			v.Set(dec.zero)
-		}
-
-		lastField = x
-
 		if coalesceBool && (f.Type == TRUE || f.Type == FALSE) {
-			for x.Kind() == reflect.Ptr {
+			for x.Kind() == reflect.Pointer {
 				if x.IsNil() {
 					x.Set(reflect.New(x.Type().Elem()))
 				}
@@ -503,8 +547,26 @@ decodeFields:
 		}
 	}
 
-	if union && lastField.IsValid() {
-		v.FieldByIndex(dec.union).Set(lastField.Addr())
+clearUnseen:
+	for _, i := range dec.clears {
+		if seen[i/64]&(1<<(i%64)) != 0 {
+			continue
+		}
+		x := v
+		for _, j := range dec.fields[i].index {
+			if x.Kind() == reflect.Pointer {
+				if x.IsNil() {
+					continue clearUnseen
+				}
+				x = x.Elem()
+			}
+			x = x.Field(j)
+		}
+		// x is either a pointer field or a union struct; zeroing a union
+		// nils its member interface, marking the union unset.
+		if x.Kind() != reflect.Pointer || !x.IsNil() {
+			x.SetZero()
+		}
 	}
 
 	return nil
@@ -515,29 +577,25 @@ type structDecoderField struct {
 	id     int16
 	flags  Flags
 	typ    Type
+	isPtr  bool
 	decode DecodeFunc
 }
 
 func decodeFuncStructOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
-	dec := &structDecoder{
-		zero: reflect.Zero(t),
-	}
+	dec := &structDecoder{}
 	decode := dec.decode
 	seen[t] = decode
 
 	fields := make([]structDecoderField, 0, t.NumField())
 	forEachStructField(t, nil, func(f structField) {
-		if f.flags.Have(Union) {
-			dec.union = f.index
-		} else {
-			fields = append(fields, structDecoderField{
-				index:  f.index,
-				id:     f.id,
-				flags:  f.flags,
-				typ:    TypeOf(f.typ),
-				decode: decodeFuncStructFieldOf(f, seen),
-			})
-		}
+		fields = append(fields, structDecoderField{
+			index:  f.index,
+			id:     f.id,
+			flags:  f.flags,
+			typ:    TypeOf(f.typ),
+			isPtr:  f.typ.Kind() == reflect.Pointer,
+			decode: decodeFuncStructFieldOf(f, seen),
+		})
 	})
 
 	minID := int16(0)
@@ -554,7 +612,7 @@ func decodeFuncStructOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 
 	dec.fields = make([]structDecoderField, (maxID-minID)+1)
 	dec.minID = minID
-	dec.required = make([]uint64, len(fields)/64+1)
+	dec.required = make([]uint64, (len(dec.fields)+63)/64)
 
 	for _, f := range fields {
 		i := f.id - minID
@@ -565,6 +623,9 @@ func decodeFuncStructOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 		dec.fields[i] = f
 		if f.flags.Have(Required) {
 			dec.required[i/64] |= 1 << (i % 64)
+		}
+		if f.isPtr || f.flags.Have(UnionType) {
+			dec.clears = append(dec.clears, int(i))
 		}
 	}
 
@@ -587,6 +648,11 @@ func decodeFuncPtrOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 	return func(r Reader, v reflect.Value, f Flags) error {
 		if v.IsNil() {
 			v.Set(reflect.New(elem))
+		} else {
+			// Reuse the allocation but not the contents: optional fields
+			// of the pointed-to value that are absent from the input must
+			// not survive from a previous decode.
+			v.Elem().SetZero()
 		}
 		return decode(r, v.Elem(), f)
 	}
@@ -596,6 +662,9 @@ func readBinary(r Reader, f func(io.Reader) error) error {
 	n, err := r.ReadLength()
 	if err != nil {
 		return err
+	}
+	if rem := remainingOf(r); rem >= 0 && n > rem {
+		return io.ErrUnexpectedEOF
 	}
 	return dontExpectEOF(f(io.LimitReader(r.Reader(), int64(n))))
 }
@@ -654,13 +723,29 @@ func skipBinary(r Reader) error {
 	if n == 0 {
 		return nil
 	}
-	switch x := r.Reader().(type) {
-	case *bufio.Reader:
-		_, err = x.Discard(int(n))
-	default:
-		_, err = io.CopyN(io.Discard, x, int64(n))
+	if rem := remainingOf(r); rem >= 0 && n > rem {
+		return io.ErrUnexpectedEOF
 	}
+	_, err = discard(r, int(n))
 	return dontExpectEOF(err)
+}
+
+type discarder interface{ Discard(int) (int, error) }
+
+// discard advances r past n bytes. The bytes-backed readers implement
+// Discard themselves; their Reader() method returns a throwaway view that
+// does not advance the read offset, so discarding through it would silently
+// desynchronize the stream. Streaming readers discard through the
+// underlying io.Reader when it supports it (*bufio.Reader does).
+func discard(r Reader, n int) (int, error) {
+	if d, ok := r.(discarder); ok {
+		return d.Discard(n)
+	}
+	if d, ok := r.Reader().(discarder); ok {
+		return d.Discard(n)
+	}
+	c, err := io.CopyN(io.Discard, r.Reader(), int64(n))
+	return int(c), err
 }
 
 func skipList(r Reader) error {
@@ -668,12 +753,7 @@ func skipList(r Reader) error {
 	if err != nil {
 		return err
 	}
-	for i := range int(l.Size) {
-		if err := skip(r, l.Type); err != nil {
-			return with(dontExpectEOF(err), &decodeErrorList{cause: l, index: i})
-		}
-	}
-	return nil
+	return skipListItems(r, l)
 }
 
 func skipSet(r Reader) error {
@@ -681,12 +761,7 @@ func skipSet(r Reader) error {
 	if err != nil {
 		return err
 	}
-	for i := range int(s.Size) {
-		if err := skip(r, s.Type); err != nil {
-			return with(dontExpectEOF(err), &decodeErrorSet{cause: s, index: i})
-		}
-	}
-	return nil
+	return skipSetItems(r, s)
 }
 
 func skipMap(r Reader) error {
@@ -694,11 +769,61 @@ func skipMap(r Reader) error {
 	if err != nil {
 		return err
 	}
+	return skipMapItems(r, m)
+}
+
+// skipItem consumes one container element of the given type. Unlike bool
+// fields, whose value compact-protocol encoders coalesce into the field
+// type, bool container elements always occupy one byte.
+func skipItem(r Reader, t Type) error {
+	switch t {
+	case TRUE, FALSE:
+		_, err := r.ReadBool()
+		return err
+	default:
+		return skip(r, t)
+	}
+}
+
+// skipListItems, skipSetItems, and skipMapItems consume the elements of a
+// container whose header has already been read. They are used both by the
+// skip functions above and by the decoders when the elements cannot be
+// decoded into the target type: the payload must still be consumed, or the
+// reader would desynchronize from the stream.
+
+func skipListItems(r Reader, l List) error {
+	if err := checkCount(r, "list size", int(l.Size), 1); err != nil {
+		return err
+	}
+	for i := range int(l.Size) {
+		if err := skipItem(r, l.Type); err != nil {
+			return with(dontExpectEOF(err), &decodeErrorList{cause: l, index: i})
+		}
+	}
+	return nil
+}
+
+func skipSetItems(r Reader, s Set) error {
+	if err := checkCount(r, "set size", int(s.Size), 1); err != nil {
+		return err
+	}
+	for i := range int(s.Size) {
+		if err := skipItem(r, s.Type); err != nil {
+			return with(dontExpectEOF(err), &decodeErrorSet{cause: s, index: i})
+		}
+	}
+	return nil
+}
+
+func skipMapItems(r Reader, m Map) error {
+	if err := checkCount(r, "map size", int(m.Size), 2); err != nil {
+		return err
+	}
 	for i := range int(m.Size) {
-		if err := skip(r, m.Key); err != nil {
+		if err := skipItem(r, m.Key); err != nil {
 			return with(dontExpectEOF(err), &decodeErrorMap{cause: m, index: i})
 		}
-		if err := skip(r, m.Value); err != nil {
+		if err := skipItem(r, m.Value); err != nil {
 			return with(dontExpectEOF(err), &decodeErrorMap{cause: m, index: i})
 		}
 	}
